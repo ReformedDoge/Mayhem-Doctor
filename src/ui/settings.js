@@ -34,7 +34,7 @@ const DEFAULT_SETTINGS = {
   crawlMaxPlayers: 600,
   crawlMaxConcurrent: 2,
   crawlDelayMs: 75,
-  crawlSaveEvery: 10,
+  crawlQueueMax: 10000,
 
   // Developer
   debugLogs: false,
@@ -910,6 +910,17 @@ export function renderSettingsTab(callbacks = {}) {
         10,
         50000,
         10,
+      ),
+    );
+
+    root.appendChild(
+      makeNumberSetting(
+        "Queue Size",
+        "Maximum number of discovered players held in the pending queue. Larger values keep the visited sample more uniform at a small memory cost.",
+        "crawlQueueMax",
+        1000,
+        200000,
+        1000,
       ),
     );
 

@@ -124,12 +124,6 @@ export const MAX_CACHED_PUUIDS   = 10;
 export const MAX_BYTES_PER_PUUID = 6  * 1024 * 1024; // 6 MB per player aka puuid
 export const MAX_TOTAL_BYTES     = 60 * 1024 * 1024; // 60 MB total
 
-// Global crawl tuning
-export const CRAWL_TARGET_GAMES    = 10_000; // stop when this many unique games collected
-export const CRAWL_MAX_PLAYERS     = 1000;    // hard cap on players visited
-export const CRAWL_BATCH_SIZE      = 20;     // games fetched per player
-export const CRAWL_MAX_CONCURRENT  = 2;      // parallel SGP requests
-export const CRAWL_DELAY_MS        = 650;     // ms between individual requests
-export const CRAWL_SAVE_EVERY      = 10;     // players between Store state saves
-// Cap for in-memory processed game dedupe set. Prune when exceeded.
-export const PROCESSED_GAME_IDS_MAX = 200000; // keep up to 100k game IDs in memory
+// Global crawl: page size of each SGP match-history request.
+// Target games, max players, concurrency, delay and queue size live in settings.
+export const CRAWL_BATCH_SIZE = 20;

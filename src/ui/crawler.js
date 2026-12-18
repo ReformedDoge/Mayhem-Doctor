@@ -22,7 +22,6 @@ import {
     BLACKLIST_ITEM_IDS,
     CRAWL_BATCH_SIZE,
     BOOT_IDS,
-    PROCESSED_GAME_IDS_MAX,
 } from '../config.js';
 import { getSettings } from './settings.js';
 import { deriveOrderedBuild, smoothedWinRate } from '../analysis.js';
@@ -31,7 +30,7 @@ import {
     saveCrawlState,
     commitCrawlState,
     clearCrawlState,
-    readGlobalStats,
+    readRawGlobalStats,
     clearGlobalStatsCache,
     stripGameRecordsFromStore,
     writeFinalCrawlStats,
@@ -78,6 +77,19 @@ function _persistFinalStats(accum, patch, mode = Mode.OFFICIAL) {
     }
 }
 
+function _releaseMemory(accum, queue) {
+    try {
+        if (accum.processedGameIds) accum.processedGameIds.clear();
+        if (accum.visited) accum.visited.clear();
+        accum.champions = {};
+        accum.processedGameIds = null;
+        accum.visited = null;
+        queue.length = 0;
+    } catch (e) {}
+    _gameBuffer = {};
+    _gameBufferCount = 0;
+}
+
 // Module-level state
 
 let _running    = false;
@@ -98,13 +110,16 @@ function delay(ms) {
 // Refresh before that can happen and on 401 (guard).
 const TOKEN_REFRESH_MS = 4 * 60 * 1000;
 
+const FETCH_ATTEMPTS = 4;
+const MAX_RETRY_AFTER_MS = 15000;
+const MAX_CONSECUTIVE_FAILURES = 10;
+
 async function refreshToken(tokenRef, force = false) {
     if (!force && Date.now() - tokenRef.fetchedAt < TOKEN_REFRESH_MS) return false;
     try {
-        const { getSgpContext } = await import('../lcu.js');
-        const ctx = await getSgpContext();
-        if (ctx?.rso?.token) {
-            tokenRef.value = ctx.rso.token;
+        const ent = await Utils.LCU.get('/entitlements/v1/token');
+        if (ent?.accessToken) {
+            tokenRef.value = ent.accessToken;
             tokenRef.fetchedAt = Date.now();
             Utils.Debug.log('[MD-Crawler] SGP token refreshed');
             return true;
@@ -125,89 +140,96 @@ function shuffle(arr) {
 }
 
 /**
- * Fetches one batch of games for a PUUID directly from the SGP endpoint.
- * Does NOT use the per-player cache - we want raw game data for all participants.
- * Returns an array of raw game objects (g.json populated).
+ * Fetches one batch of games for a PUUID
+ * Retries 401, 429, 5xx and network errors with backoff.
+ * Returns { games, failed }: failed is true only when every attempt failed,
  */
 async function fetchRawBatch(puuid, sgpServer, tokenRef, startIndex, mode = Mode.OFFICIAL) {
     const tag = `q_${getQueueId(mode)}`;
     const url = `${sgpServer}/match-history-query/v1/products/lol/player/${puuid}/SUMMARY` +
                 `?startIndex=${startIndex}&count=${CRAWL_BATCH_SIZE}&tag=${tag}`;
 
-    let resp = await fetch(url, {
-        headers: { Authorization: `Bearer ${tokenRef.value}` },
-    });
-
-    // Token rotation guard: refresh once and retry the same request
-    if (resp.status === 401) {
-        Utils.Debug.warn(`[MD-Crawler] SGP 401 for ${puuid.slice(0, 8)}… - refreshing token and retrying`);
-        const refreshed = await refreshToken(tokenRef, true);
-        if (refreshed) {
+    for (let attempt = 0; attempt < FETCH_ATTEMPTS; attempt++) {
+        const isLast = attempt === FETCH_ATTEMPTS - 1;
+        let resp;
+        try {
             resp = await fetch(url, {
                 headers: { Authorization: `Bearer ${tokenRef.value}` },
             });
+        } catch {
+            if (!isLast) await delay(500 * 2 ** attempt);
+            continue;
         }
+
+        if (resp.status === 401) {
+            Utils.Debug.warn(`[MD-Crawler] SGP 401 for ${puuid.slice(0, 8)}… - refreshing token and retrying`);
+            const before = tokenRef.value;
+            await refreshToken(tokenRef, true);
+            if (tokenRef.value === before && !isLast) await delay(1000 * 2 ** attempt);
+            continue;
+        }
+
+        if (resp.status === 429 || resp.status >= 500) {
+            const retryAfter = Number(resp.headers.get('Retry-After')) * 1000;
+            const wait = retryAfter > 0 ? Math.min(retryAfter, MAX_RETRY_AFTER_MS) : 1000 * 2 ** attempt;
+            if (!isLast) await delay(wait);
+            continue;
+        }
+
+        if (!resp.ok) {
+            Utils.Debug.warn(`[MD-Crawler] SGP ${resp.status} for ${puuid.slice(0, 8)}… - skipped`);
+            return { games: [], failed: false };
+        }
+
+        const data = await resp.json();
+        return { games: data.games || [], failed: false };
     }
 
-    if (!resp.ok) {
-        if (resp.status !== 401) {
-            Utils.Debug.warn(`[MD-Crawler] SGP ${resp.status} for ${puuid.slice(0, 8)}… - skipped`);
-        }
-        return [];
-    }
-    const data = await resp.json();
-    return data.games || [];
+    Utils.Debug.warn(`[MD-Crawler] SGP request failed after retries for ${puuid.slice(0, 8)}…`);
+    return { games: [], failed: true };
+}
+
+function isOlderPatch(label, target) {
+    const [aMaj, aMin] = String(label).split('.').map(Number);
+    const [bMaj, bMin] = String(target).split('.').map(Number);
+    if (![aMaj, aMin, bMaj, bMin].every(Number.isFinite)) return false;
+    return aMaj !== bMaj ? aMaj < bMaj : aMin < bMin;
 }
 
 /**
  * Processes a single raw game into the crawler's accumulator.
- * Returns the list of participant PUUIDs for queue expansion.
+ * Returns the participant PUUIDs for queue expansion whether the game was newly accumulated (isValid)
+ * and whether it is off-patch and strictly older than the target patch (olderThanTarget). Unknown or malformed versions are never reported as older.
  */
 function processGame(rawGame, targetPatch, accum, mode = Mode.OFFICIAL) {
     const detail = rawGame.json;
-    if (!detail) return { participants: [], isValid: false };
-    if (!getValidQueueIds(mode).includes(detail.queueId)) return { participants: [], isValid: false };
+    if (!detail) return { participants: [], isValid: false, olderThanTarget: false };
+    if (!getValidQueueIds(mode).includes(detail.queueId)) return { participants: [], isValid: false, olderThanTarget: false };
 
-    const participantPuuids = detail.participants.map(p => p.puuid);
+    const participantPuuids = detail.participants.map(p => p.puuid).filter(Boolean);
 
     // Patch filter skip STATS accumulation if not on the target patch
     const gamePatch = toPatchLabel(detail.gameVersion || '');
-    if (targetPatch && gamePatch !== targetPatch) return { participants: participantPuuids, isValid: false };
+    if (targetPatch && gamePatch !== targetPatch) {
+        return { participants: participantPuuids, isValid: false, olderThanTarget: isOlderPatch(gamePatch, targetPatch) };
+    }
     if (gamePatch && gamePatch !== 'Unknown') accum.seenPatches.add(gamePatch);
 
     // Game-level dedup
     const gameCreation = detail.gameCreation;
-    if (accum.processedGameIds.has(gameCreation)) return { participants: participantPuuids, isValid: false };
+    if (!Number.isFinite(gameCreation)) return { participants: participantPuuids, isValid: false, olderThanTarget: false };
+    if (accum.processedGameIds.has(gameCreation)) return { participants: participantPuuids, isValid: false, olderThanTarget: false };
     accum.processedGameIds.add(gameCreation);
-    
-    // Periodically prune oldest entries if the set grows beyond the configured cap.
-    try {
-        if (!accum._processedSincePrune) accum._processedSincePrune = 0;
-        accum._processedSincePrune++;
-        const PRUNE_INTERVAL = 1000;
-        if (accum._processedSincePrune >= PRUNE_INTERVAL) {
-            accum._processedSincePrune = 0;
-            while (accum.processedGameIds.size > PROCESSED_GAME_IDS_MAX) {
-                const it = accum.processedGameIds.values();
-                const oldest = it.next().value;
-                if (oldest === undefined) break;
-                accum.processedGameIds.delete(oldest);
-            }
-        }
-    } catch (e) {
-        Utils.Debug.error('[MD-Crawler] processedGameIds prune failed:', e);
-    }
 
     // Remake check
     const isRemake =
         detail.gameDuration < 180 &&
         detail.participants.some(p => p.teamEarlySurrendered);
+    if (isRemake) return { participants: participantPuuids, isValid: false, olderThanTarget: false };
 
     accum.totalGames++;
 
     for (const part of detail.participants) {
-        if (isRemake) continue;
-
         const champId = String(part.championId);
         const win = part.win;
 
@@ -245,16 +267,15 @@ function processGame(rawGame, targetPatch, accum, mode = Mode.OFFICIAL) {
         _bufferGameRecord(champId, [win ? 1 : 0, finalItems, augments, orderedBuild, gameCreation]);
     }
 
-    return { participants: participantPuuids, isValid: true };
+    return { participants: participantPuuids, isValid: true, olderThanTarget: false };
 }
 
 /**
- * Processes one PUUID: fetches up to maxBatches of games, accumulates stats,
- * and returns new PUUIDs to enqueue.
+ * Processes one PUUID: fetches up to maxBatches of games, accumulates stats, and returns new PUUIDs to enqueue.
+ * failed is true when a request could not be completed, so the caller can retry the player later.
  */
 async function processPlayer(puuid, sgpServer, tokenRef, targetPatch, accum, maxBatches = 1, mode = Mode.OFFICIAL) {
     const newPuuids = [];
-    let consecutiveEmptyBatches = 0;
 
     for (let i = 0; i < maxBatches; i++) {
         // Stop fetching for this player if we hit the global target
@@ -265,38 +286,32 @@ async function processPlayer(puuid, sgpServer, tokenRef, targetPatch, accum, max
             await delay(getSettings().crawlDelayMs);
         }
 
-        const rawBatch = await fetchRawBatch(puuid, sgpServer, tokenRef, i * CRAWL_BATCH_SIZE, mode);
-        
-        // If the API returns nothing, this player has no more games.
-        if (rawBatch.length === 0) break;
-        
-        let foundNewParticipants = false;
+        const { games, failed } = await fetchRawBatch(puuid, sgpServer, tokenRef, i * CRAWL_BATCH_SIZE, mode);
+        if (failed) return { newPuuids, failed: true };
 
-        for (const rawGame of rawBatch) {
+        // If the API returns nothing, this player has no more games.
+        if (games.length === 0) break;
+
+        let olderCount = 0;
+
+        for (const rawGame of games) {
             if (accum.totalGames >= getSettings().crawlTargetGames) break;
-            
-            const { participants, isValid } = processGame(rawGame, targetPatch, accum, mode);
-            
-            if (participants.length > 0) {
-                foundNewParticipants = true;
-            }
-            
+
+            const { participants, olderThanTarget } = processGame(rawGame, targetPatch, accum, mode);
+            if (olderThanTarget) olderCount++;
+
             for (const p of participants) {
                 if (!accum.visited.has(p)) newPuuids.push(p);
             }
         }
-        
-        if (!foundNewParticipants) {
-            consecutiveEmptyBatches++;
-            if (consecutiveEmptyBatches >= 2) break;
-        } else {
-            consecutiveEmptyBatches = 0;
-        }
-        
+
+        // History is newest-first, so once an entire batch is older than the target patch, later batches are too.
+        if (targetPatch && olderCount === games.length) break;
+
         // If the batch returned fewer than 20 games, we've reached the very end of their history.
-        if (rawBatch.length < CRAWL_BATCH_SIZE) break;
+        if (games.length < CRAWL_BATCH_SIZE) break;
     }
-    return newPuuids;
+    return { newPuuids, failed: false };
 }
 
 // Main crawl loop
@@ -345,6 +360,18 @@ export async function startCrawl(myPuuid, sgpServer, rsoToken, targetPatch, onPr
 
     let queue = [];
     let queueSet = new Set();
+    let queueOffered = 0;
+    const retryCounts = new Map();
+
+    const crawlSnapshot = (queueSnapshot) => ({
+        patch: targetPatch,
+        queue: queueSnapshot,
+        visited: accum.visited,
+        processedGameIds: accum.processedGameIds,
+        totalGames: accum.totalGames,
+        seenPatches: accum.seenPatches,
+        startedAt: resume?.startedAt || Date.now(),
+    });
 
     if (resume && isSamePatch) {
         // Restore state from a previous (possibly partial) crawl
@@ -362,14 +389,10 @@ export async function startCrawl(myPuuid, sgpServer, rsoToken, targetPatch, onPr
         // (no double-counting) but their participants will be re-discovered,
         // refilling the queue for continued BFS expansion.
         if (queue.length === 0 && accum.totalGames < getSettings().crawlTargetGames && accum.visited.size > 0) {
-            const visitedArr = [...accum.visited];
+            const visitedArr = [...accum.visited].filter(p => !String(p).startsWith('dummy-'));
             const reseedCount = Math.min(30, visitedArr.length);
 
-            // Previously: visitedArr.slice(-reseedCount) - took the most recently
-            // visited players (frontier nodes), whose neighbours were already exhausted,
-            // causing the reseed to spin in the same graph cluster.
-            //
-            // Now: random sample across all visited players so the BFS can discover
+            // Random sample across all visited players so the BFS can discover
             // parts of the graph whose neighbours were never fully explored.
             shuffle(visitedArr);
             const reseed = visitedArr.slice(0, reseedCount);
@@ -377,6 +400,7 @@ export async function startCrawl(myPuuid, sgpServer, rsoToken, targetPatch, onPr
             reseed.forEach(p => {
                 accum.visited.delete(p);
                 queue.push(p);
+                queueSet.add(p);
             });
             report('running', { message: `Queue was empty - re-seeding from ${reseed.length} previously visited players…` });
         } else {
@@ -387,7 +411,7 @@ export async function startCrawl(myPuuid, sgpServer, rsoToken, targetPatch, onPr
         // Fresh crawl - clear old state
         clearCrawlState(mode);
         queue = [myPuuid];
-        
+
         try {
             const idx = readCacheIndex(mode);
             if (idx && Array.isArray(idx.puuids)) {
@@ -401,68 +425,104 @@ export async function startCrawl(myPuuid, sgpServer, rsoToken, targetPatch, onPr
         report('running', { message: 'Starting fresh crawl…' });
     }
 
-    // Load existing champion stats into the accumulator so both fresh and
-    // resumed crawls preserve previously-collected s[] data.  On resume,
-    // processedGameIds prevents double-counting.
-    const existing = readGlobalStats(mode);
-    if (existing) {
-        for (const [champId, cS] of Object.entries(existing.stats.champions)) {
-            if (!accum.champions[champId]) {
-                accum.champions[champId] = { s: { ...cS }, g: [] };
+    queueOffered = queue.length;
+
+    // Reservoir admission keeps the queue a roughly uniform sample of every discovered player once it reaches crawlQueueMax; dequeue picks at random.
+    function enqueue(p) {
+        if (!p || accum.visited.has(p) || queueSet.has(p)) return;
+        const max = getSettings().crawlQueueMax;
+        queueOffered++;
+        if (queue.length < max) {
+            queue.push(p);
+            queueSet.add(p);
+            return;
+        }
+        const j = Math.floor(Math.random() * queueOffered);
+        if (j < max) {
+            queueSet.delete(queue[j]);
+            queue[j] = p;
+            queueSet.add(p);
+        }
+    }
+
+    function dequeue() {
+        const i = Math.floor(Math.random() * queue.length);
+        const p = queue[i];
+        queue[i] = queue[queue.length - 1];
+        queue.pop();
+        queueSet.delete(p);
+        return p;
+    }
+
+    // Seed from the raw saved blob (s[] stats, totals, game ids) without unpacking every record.
+    // Stats from a different patch are never merged.
+    // On a patch change the previous data stays in memory until the final write
+    // which runs on every exit (done, cancelled, error) and replaces it with what this crawl collected.
+    const raw = readRawGlobalStats(mode);
+    const existing = raw && raw.totalGames > 0 ? raw : null;
+    const patchMismatch = !!existing && !!targetPatch && (existing.patch || null) !== targetPatch;
+    const resumed = !!(resume && isSamePatch);
+    const carryStats = !!existing && !patchMismatch;
+
+    if (existing) (existing.seenPatches || []).forEach(p => accum.seenPatches.add(p));
+
+    if (carryStats) {
+        for (const [champId, entry] of Object.entries(existing.champions || {})) {
+            const s = entry.s || [0, 0, 0, 0, 0, 0];
+            accum.champions[champId] = {
+                s: { games: s[0], wins: s[1], kills: s[2], deaths: s[3], assists: s[4], dmg: s[5] },
+                g: [],
+            };
+            if (!resumed) {
+                for (const rec of entry.g || []) {
+                    if (rec[4] != null) accum.processedGameIds.add(rec[4]);
+                }
             }
         }
-        // If we lost the crawl state but stats exist, inherit the totals 
-        // to prevent crawler from zeroing out total games.
-        if (!resume) {
-            accum.totalGames = existing.meta.totalGames || 0;
-            const prevVisited = existing.meta.visitedCount || 0;
-            if (existing.meta && existing.meta.seenPatches) {
-                existing.meta.seenPatches.forEach(p => accum.seenPatches.add(p));
-            }
+
+        // If we lost the crawl state but stats exist, inherit the totals to prevent crawler from zeroing out total games.
+        if (!resumed) {
+            accum.totalGames = existing.totalGames || 0;
+            const prevVisited = existing.visitedCount || 0;
             // Pad the visited set with dummy keys to restore its `.size` property visually
             // without interfering with actual PUUID `has()` checks.
             for (let i = 0; i < prevVisited; i++) {
                 accum.visited.add(`dummy-${i}`);
             }
-
-            // Populate processedGameIds from existing game records so a fresh
-            // crawl never re-processes games already in the saved data.
-            if (existing.champGames) {
-                for (const records of Object.values(existing.champGames)) {
-                    for (const rec of records) {
-                        if (rec.gameCreation) {
-                            accum.processedGameIds.add(rec.gameCreation);
-                        }
-                    }
-                }
-                if (accum.processedGameIds.size > 0) {
-                    report('running', { message: `Indexed ${accum.processedGameIds.size.toLocaleString()} existing games for dedup.` });
-                }
+            if (accum.processedGameIds.size > 0) {
+                report('running', { message: `Indexed ${accum.processedGameIds.size.toLocaleString()} existing games for dedup.` });
             }
         }
-        clearGlobalStatsCache(mode);
     }
 
-    // Strip g[] game records from DataStore into the in-memory game buffer.
-    // Since we do zero writes to md-global-stats during the crawl, the file
-    // stays tiny on disk.  Records are written back once at crawl end via
-    // _persistFinalStats.
-    try {
-        const strippedG = stripGameRecordsFromStore(mode);
-        for (const [champId, records] of Object.entries(strippedG)) {
-            if (!_gameBuffer[champId]) _gameBuffer[champId] = [];
-            for (const rec of records) _gameBuffer[champId].push(rec);
-            _gameBufferCount += records.length;
+    if (resumed && !carryStats) {
+        accum.totalGames = 0;
+        accum.processedGameIds = new Set();
+        accum.visited = new Set();
+    }
+
+    clearGlobalStatsCache(mode);
+
+    // Strip g[] game records into the in-memory game buffer.
+    // Since we do zero writes to md-global-stats during the crawl, the file stays tiny on disk.
+    // Records are written back once at crawl end via _persistFinalStats.
+    if (carryStats) {
+        try {
+            const strippedG = stripGameRecordsFromStore(mode);
+            for (const [champId, records] of Object.entries(strippedG)) {
+                if (!_gameBuffer[champId]) _gameBuffer[champId] = [];
+                for (const rec of records) _gameBuffer[champId].push(rec);
+                _gameBufferCount += records.length;
+            }
+        } catch (e) {
+            Utils.Debug.error('[MD-Crawler] Failed to strip g[] from DataStore at crawl start:', e);
         }
-    } catch (e) {
-        Utils.Debug.error('[MD-Crawler] Failed to strip g[] from DataStore at crawl start:', e);
     }
 
-    let playersSinceLastSave = 0;
-    // Track only NEW players added during THIS session so the cap resets on resume.
-    // Without this, a resumed crawl with e.g. 601 already-visited would immediately
-    // hit the CRAWL_MAX_PLAYERS=600 cap and exit without doing any work.
+    // Track only new players added during this session so the cap resets on resume.
+    // Without this, a resumed crawl with e.g. 601 already-visited would immediately hit the crawlMaxPlayers cap and exit without doing any work.
     let newPlayersThisSession = 0;
+    let consecutiveFailures = 0;
 
     // Main BFS loop
     try {
@@ -472,25 +532,12 @@ export async function startCrawl(myPuuid, sgpServer, rsoToken, targetPatch, onPr
             newPlayersThisSession < getSettings().crawlMaxPlayers &&
             !_cancelFlag
         ) {
-            // Shuffle periodically to avoid clustering
-            if (accum.visited.size % 50 === 0 && accum.visited.size > 0) {
-                shuffle(queue);
-            }
-
-            // Drain duplicate PUUIDs from the front of the queue
-            while (queue.length > 0 && accum.visited.has(queue[0])) {
-                const p = queue.shift();
-                queueSet.delete(p);
-            }
-            if (queue.length === 0) break;
-
-            // Concurrent batch 
+            // Concurrent batch
             const batchSize = Math.min(getSettings().crawlMaxConcurrent, queue.length);
             const batch     = [];
 
             for (let i = 0; i < batchSize; i++) {
-                const puuid = queue.shift();
-                queueSet.delete(puuid);
+                const puuid = dequeue();
                 if (!puuid || accum.visited.has(puuid)) continue;
                 accum.visited.add(puuid);
                 newPlayersThisSession++;
@@ -517,62 +564,52 @@ export async function startCrawl(myPuuid, sgpServer, rsoToken, targetPatch, onPr
                             await delay(index * getSettings().crawlDelayMs);
                         }
                         return processPlayer(puuid, sgpServer, tokenRef, targetPatch, accum, digDeep ? 5 : 1, mode);
-                    })().then(newPuuids => ({ newPuuids }));
+                    })();
                 })
             );
 
-            for (const res of workerResults) {
-                if (res.status === 'fulfilled') {
-                    for (const p of res.value.newPuuids) {
-                        if (!accum.visited.has(p) && !queueSet.has(p) && queue.length < 10000) {
-                            queue.push(p);
-                            queueSet.add(p);
-                        }
-                    }
+            batch.forEach((puuid, idx) => {
+                const res = workerResults[idx];
+                const failed = res.status === 'rejected' || res.value.failed;
+                if (res.status === 'fulfilled') res.value.newPuuids.forEach(enqueue);
+                if (!failed) {
+                    consecutiveFailures = 0;
+                    return;
                 }
+
+                consecutiveFailures++;
+                const attempts = (retryCounts.get(puuid) || 0) + 1;
+                retryCounts.set(puuid, attempts);
+                if (attempts <= 2) {
+                    accum.visited.delete(puuid);
+                    newPlayersThisSession--;
+                    enqueue(puuid);
+                }
+            });
+
+            if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+                throw new Error(`${consecutiveFailures} consecutive player requests failed; progress saved, resume when the connection is stable`);
             }
+
             // Wait between requests
             if (getSettings().crawlDelayMs > 0) {
                 await delay(getSettings().crawlDelayMs);
-            }
-
-            playersSinceLastSave += batch.length;
-
-            // Periodic save - crawl state only (md-global-crawl).
-            // No writes to md-global-stats; everything persists at crawl end.
-            if (playersSinceLastSave >= getSettings().crawlSaveEvery) {
-                playersSinceLastSave = 0;
-                saveCrawlState({
-                    patch: targetPatch,
-                    queue: [...queue],
-                    visited: accum.visited,
-                    processedGameIds: accum.processedGameIds,
-                    totalGames: accum.totalGames,
-                    startedAt: resume?.startedAt || Date.now(),
-                }, mode);
             }
         }
     } catch (e) {
         Utils.Debug.error('[MD-Crawler] Crawl error:', e);
         // Save progress before surfacing the error
-        saveCrawlState({
-            patch: targetPatch,
-            queue: [...queue],
-            visited: accum.visited,
-            processedGameIds: accum.processedGameIds,
-            totalGames: accum.totalGames,
-            seenPatches: accum.seenPatches,
-            startedAt: resume?.startedAt || Date.now(),
-        }, mode);
+        saveCrawlState(crawlSnapshot([...queue]), mode);
         commitCrawlState(mode);
         // Persist all stats (s[] + g[]) in one write.
         _persistFinalStats(accum, targetPatch, mode);
         _running = false;
         report('error', { error: e.message, message: `Crawl error: ${e.message}` });
+        _releaseMemory(accum, queue);
         return;
     }
 
-    // Write final stats (s[] + g[]) to DataStore in a single operation.
+    // Write final stats (s[] + g[]) in a single operation.
     _persistFinalStats(accum, targetPatch, mode);
 
     const reachedTarget = accum.totalGames >= getSettings().crawlTargetGames;
@@ -580,15 +617,7 @@ export async function startCrawl(myPuuid, sgpServer, rsoToken, targetPatch, onPr
     if (_cancelFlag || !reachedTarget) {
         // Cancelled OR stopped early (player cap / queue empty before reaching target).
         // Save the remaining queue so the crawl can be resumed.
-        saveCrawlState({
-            patch: targetPatch,
-            queue: [...queue],
-            visited: accum.visited,
-            processedGameIds: accum.processedGameIds,
-            totalGames: accum.totalGames,
-            seenPatches: accum.seenPatches,
-            startedAt: resume?.startedAt || Date.now(),
-        }, mode);
+        saveCrawlState(crawlSnapshot([...queue]), mode);
         commitCrawlState(mode);
         _running = false;
         if (_cancelFlag) {
@@ -601,39 +630,9 @@ export async function startCrawl(myPuuid, sgpServer, rsoToken, targetPatch, onPr
                          (queue.length > 0 ? 'Click Resume to continue.' : 'Queue exhausted.'),
             });
         }
-    // Teardown: clear large in-memory structures so CEF can reclaim memory.
-    try {
-        // Clear accumulator sets and champion maps
-        if (accum) {
-            if (accum.processedGameIds && typeof accum.processedGameIds.clear === 'function') accum.processedGameIds.clear();
-            if (accum.visited && typeof accum.visited.clear === 'function') accum.visited.clear();
-            accum.champions = {};
-            accum.processedGameIds = null;
-            accum.visited = null;
-        }
-    } catch (e) {}
-
-    try {
-        queue.length = 0;
-        queueSet = null;
-    } catch (e) {}
-
-    // Drop module-level buffer
-    try {
-        _gameBuffer = {};
-        _gameBufferCount = 0;
-    } catch (e) {}
     } else {
         // Target reached - truly done, no need to resume
-        saveCrawlState({
-            patch: targetPatch,
-            queue: [], // intentionally empty: target met
-            visited: accum.visited,
-            processedGameIds: accum.processedGameIds,
-            totalGames: accum.totalGames,
-            seenPatches: accum.seenPatches,
-            startedAt: resume?.startedAt || Date.now(),
-        }, mode);
+        saveCrawlState(crawlSnapshot([]), mode);
         commitCrawlState(mode);
         _running = false;
         report('done', {
@@ -642,4 +641,6 @@ export async function startCrawl(myPuuid, sgpServer, rsoToken, targetPatch, onPr
                      `${Object.keys(accum.champions).length} champions covered.`,
         });
     }
+
+    _releaseMemory(accum, queue);
 }

@@ -355,14 +355,12 @@ export function stripGameRecordsFromStore(mode = Mode.OFFICIAL) {
     try {
         const raw = getRawGlobalStats(mode);
         const stripped = {};
+        const champions = {};
         for (const [champId, entry] of Object.entries(raw.champions || {})) {
-            if (entry.g && entry.g.length > 0) {
-                stripped[champId] = entry.g;
-                entry.g = [];
-            }
+            if (entry.g && entry.g.length > 0) stripped[champId] = entry.g;
+            champions[champId] = { s: entry.s, g: [] };
         }
-        raw.savedAt = Date.now();
-        _rawGlobalStatsCache[mode] = raw;
+        _rawGlobalStatsCache[mode] = { ...raw, champions, savedAt: Date.now() };
         return stripped;
     } catch (e) {
         Utils.Debug.error('[MD-GlobalCache] stripGameRecordsFromStore failed:', e);
